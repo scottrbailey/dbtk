@@ -15,8 +15,13 @@ Key techniques shown:
   - Column comment on the Fielding Pct header cell
   - Hidden column (team_name used for filtering, not shown in the sheet)
   - Different formatting applied per sheet
-  - Writer-level headers= replacing underscores with spaces for display labels
-    while keeping underscore field names for column rule pattern matching
+  - Writer-level headers= replacing underscores with spaces for display labels;
+    column rules still match on column names, not display labels
+  - Column rules written with normalized names: the data's original names are
+    capitalized ('Pos', 'Games_Played'), and rules like 'pos:weight' and
+    'games_played:slugging_pct' match their normalized forms ('pos',
+    'games_played'). Original names work too ('Pos:Weight'); matching is
+    case-sensitive, so a pattern must be one form or the other.
 """
 
 import copy
@@ -29,9 +34,9 @@ OUT_FILE  = Path(__file__).parent / 'output' / 'MLB-1927.xlsx'
 AMERICAN_LEAGUE = ['Detroit Tigers', 'New York Yankees', 'Philadelphia Athletics', 'Washington Senators']
 NATIONAL_LEAGUE = ['Chicago Cubs', 'New York Giants', 'Pittsburgh Pirates', 'St. Louis Cardinals']
 
-"""Columns: 
-Name, Pos, Bats, Throws, Age, Birth_Year, Birth_City, Birth_State, Birth_Country, Height, Weight, Games_Played, 
-At_Bats, Runs, Hits, Doubles, Triples, Home_Runs, Runs_Batted_In, Walks, Strikeouts, Batting_Avg, On_Base_Pct, 
+"""Columns (original names; the rules below use their normalized, lowercase forms):
+Name, Pos, Bats, Throws, Age, Birth_Year, Birth_City, Birth_State, Birth_Country, Height, Weight, Games_Played,
+At_Bats, Runs, Hits, Doubles, Triples, Home_Runs, Runs_Batted_In, Walks, Strikeouts, Batting_Avg, On_Base_Pct,
 Slugging_Pct, Putouts, Assists, Errors, Double_Plays, Fielding_Pct, team_name
 """
 

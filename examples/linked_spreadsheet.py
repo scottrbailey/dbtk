@@ -30,9 +30,22 @@ LinkSource Types Used
 
 Link Specifications
 -------------------
-- `'primary_title': 'titles'` - External link to IMDB movie page
-- `'name': 'names'` - External link to IMDB person page (reusable)
-- `'movie_1': 'titles:internal'` - Internal link to Movies sheet row
+- `'Primary Title': 'titles'` - External link to IMDB movie page
+- `'Name': 'names'` - External link to IMDB person page (reusable)
+- `'Movie 1': 'titles:internal'` - Internal link to Movies sheet row
+
+Column Names
+------------
+The queries alias columns with quoted names ("Primary Title", "Movie 1"). Every
+place that names a column accepts either the original name or its normalized
+form, case-sensitively:
+
+- `links` keys: `'Primary Title'` or `'primary_title'`, `'Movie 1'` or `'movie_1'`
+- `key_column`: `'tconst'` (original and normalized are the same here)
+- `url_template` / `text_template`: `{primary_title}`, `{start_year}` (normalized,
+  read through the Record; `{Primary Title}` works as well)
+
+A `links` key that matches no column on a sheet logs a warning and is skipped.
 
 Output
 ------
