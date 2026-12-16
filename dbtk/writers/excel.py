@@ -9,8 +9,10 @@ from datetime import datetime, date, time
 from zipfile import BadZipFile
 import fnmatch
 import hashlib
+import itertools
 
 from .base import BatchWriter, RecordLike
+from ..utils import normalize_field_name
 
 if TYPE_CHECKING:
     from openpyxl.worksheet.worksheet import Worksheet
@@ -35,6 +37,33 @@ _BUILTIN_STYLE_NAMES = frozenset({
     'bold_style', 'header_vert_style',
     'currency_style', 'percent_style', 'comma_style',
 })
+
+
+def _normalized_names(columns: List[str], sample: Any = None) -> List[str]:
+    """Normalized names parallel to ``columns`` (the original names).
+
+    When ``sample`` is a Record, its own ``_fields_normalized`` are used, so
+    names match the Record's attribute names (including collision suffixes
+    such as ``student_id_2``). Any other column is normalized with
+    :func:`normalize_field_name`.
+    """
+    fields = getattr(sample, '_fields', None)
+    fields_normalized = getattr(sample, '_fields_normalized', None)
+    mapping = dict(zip(fields, fields_normalized)) if fields and fields_normalized else {}
+    return [mapping.get(col) or normalize_field_name(col) for col in columns]
+
+
+def _resolve_column(name: str, columns: List[str], normalized: List[str]) -> Optional[str]:
+    """Resolve a user-supplied column name to its original name.
+
+    Matches the exact original name first, then the exact normalized name.
+    Returns None when neither matches.
+    """
+    if name in columns:
+        return name
+    if name in normalized:
+        return columns[normalized.index(name)]
+    return None
 
 
 class ColumnRule:
@@ -121,7 +150,8 @@ class ExcelFormat:
         can redefine ``comma_style``, ``currency_style``, etc.
     columns : dict, optional
         Pattern → :class:`ColumnRule` (or plain dict). Patterns are
-        case-insensitive fnmatch globs, literals, or ``'start:end'`` ranges.
+        fnmatch globs, literals, or ``'start:end'`` ranges, matched against
+        each column's original name or its normalized name (case-sensitive).
     rows : dict, optional
         Row-type formatting. Recognised keys:
 
@@ -305,10 +335,11 @@ class ExcelWriter(BatchWriter):
         self.formatting: dict = formatting or {}
 
         self._link_mapping: dict = {}
+        self._columns_normalized: List[str] = []
         self._style_cache: dict = {}
         self._named_style_objects: dict = {}
         self._col_rules: list = [
-            (k.lower(), k, v.to_dict() if isinstance(v, ColumnRule) else v)
+            (k, v.to_dict() if isinstance(v, ColumnRule) else v)
             for k, v in self.formatting.get('columns', {}).items()
         ]
 
@@ -377,6 +408,33 @@ class ExcelWriter(BatchWriter):
         with open(self.output_path, mode='r+b'):
             pass  # make sure it is actually writable (not open in Excel)
         return self.output_path.stat().st_size == 0
+
+    def _peek_normalized_columns(self) -> List[str]:
+        """Normalized names parallel to self.columns, taken from the first row.
+
+        Peeks at data_iterator and puts the row back, so a Record's own
+        ``_fields_normalized`` can be used.
+        """
+        sample = None
+        if self.data_iterator is not None:
+            rows = iter(self.data_iterator)
+            try:
+                sample = next(rows)
+            except StopIteration:
+                self.data_iterator = iter(())
+            else:
+                self.data_iterator = itertools.chain([sample], rows)
+        return _normalized_names(self.columns, sample)
+
+    def _resolve_column(self, name: str) -> Optional[str]:
+        """Resolve a user-supplied column name (original or normalized) for the current data."""
+        return _resolve_column(name, self.columns, self._columns_normalized)
+
+    def _bind_columns(self) -> None:
+        """Hook: resolve user-supplied column names once the data's columns are known.
+
+        Called before any row is written. The base writer has nothing to bind.
+        """
 
     def _discard_sheet(self, sheet_name: str) -> None:
         """Remove a sheet whose write failed so a partial sheet is never saved."""
@@ -470,24 +528,31 @@ class ExcelWriter(BatchWriter):
         for name, props in fmt.get('styles', {}).items():
             self._add_named_style(self._build_named_style(name, props))
 
-    def _build_col_fmt_map(self, columns: List[str], col_rules: list = None) -> list:
+    def _build_col_fmt_map(self, columns: List[str], col_rules: list = None,
+                           normalized: Optional[List[str]] = None) -> list:
         """Build per-column formatting list from wildcard pattern rules.
 
         Returns a list (indexed by 0-based column position) of property dicts.
         Patterns are applied in definition order; later rules win per property.
-        Three pattern forms are supported (all case-insensitive):
+        Each pattern is matched (case-sensitively) against a column's original
+        name and its normalized name; a column matching in either form matches
+        once. Three pattern forms are supported:
           - fnmatch glob: ``'*_fee*'``, ``'resv_*'``
           - range: ``'start:end'``, ``':end'`` (from first), ``'start:'`` (to last)
             A pattern is only treated as a range if it contains ``:`` with no wildcard
-            characters and does not itself match a column name literally.
-          - literal: any exact column name (handled by fnmatch as a degenerate glob)
+            characters and does not itself match a column name literally. Raises
+            ValueError if an endpoint matches no column.
+          - literal: one column, by exact original name, else by normalized name
+        A glob or literal that matches no column is ignored, so one formatting
+        dict can be shared by sheets with different columns.
         """
         if col_rules is None:
             col_rules = self._col_rules
         if not col_rules:
             return []
+        if normalized is None:
+            normalized = _normalized_names(columns)
         result: List[dict] = [{} for _ in columns]
-        cols_lower = [c.lower() for c in columns]
 
         def _apply(dest: dict, props: dict) -> None:
             """Merge props into dest, composing overlapping 'style' values."""
@@ -499,8 +564,11 @@ class ExcelWriter(BatchWriter):
                 else:
                     dest[k] = v
 
-        for pattern_lower, pattern, props in col_rules:
-            is_range = ':' in pattern_lower and not any(c in pattern_lower for c in '*?[') and pattern_lower not in cols_lower
+        for pattern, props in col_rules:
+            is_range = (
+                ':' in pattern and not any(c in pattern for c in '*?[')
+                and _resolve_column(pattern, columns, normalized) is None
+            )
 
             if 'group_label' in props and not is_range:
                 logger.warning(
@@ -511,20 +579,28 @@ class ExcelWriter(BatchWriter):
 
             if is_range:
                 # Range syntax: 'start:end', ':end', 'start:'
-                start_str, end_str = pattern_lower.split(':', 1)
+                start_str, end_str = pattern.split(':', 1)
                 start_str, end_str = start_str.strip(), end_str.strip()
 
                 if start_str:
-                    if start_str not in cols_lower:
-                        raise ValueError(f"Range start column '{start_str}' not found in result set")
-                    start_idx = cols_lower.index(start_str)
+                    start_col = _resolve_column(start_str, columns, normalized)
+                    if start_col is None:
+                        raise ValueError(
+                            f"Range start column '{start_str}' not found in result set "
+                            f"(columns: {columns}; normalized: {normalized})"
+                        )
+                    start_idx = columns.index(start_col)
                 else:
                     start_idx = 0
 
                 if end_str:
-                    if end_str not in cols_lower:
-                        raise ValueError(f"Range end column '{end_str}' not found in result set")
-                    end_idx = cols_lower.index(end_str)
+                    end_col = _resolve_column(end_str, columns, normalized)
+                    if end_col is None:
+                        raise ValueError(
+                            f"Range end column '{end_str}' not found in result set "
+                            f"(columns: {columns}; normalized: {normalized})"
+                        )
+                    end_idx = columns.index(end_col)
                 else:
                     end_idx = len(columns) - 1
 
@@ -536,10 +612,17 @@ class ExcelWriter(BatchWriter):
 
                 for i in range(start_idx, end_idx + 1):
                     _apply(result[i], props)
+            elif not any(c in pattern for c in '*?['):
+                # Literal: resolve to one column (exact original name wins over
+                # another column's normalized name). No match: rule is skipped.
+                col_name = _resolve_column(pattern, columns, normalized)
+                if col_name is not None:
+                    _apply(result[columns.index(col_name)], props)
             else:
-                # fnmatch glob (also handles literal column names)
-                for col_idx, col_name_lower in enumerate(cols_lower):
-                    if fnmatch.fnmatch(col_name_lower, pattern_lower):
+                # fnmatch glob. fnmatchcase, not fnmatch, so matching doesn't
+                # depend on the OS's case rules.
+                for col_idx, (col_name, col_norm) in enumerate(zip(columns, normalized)):
+                    if fnmatch.fnmatchcase(col_name, pattern) or fnmatch.fnmatchcase(col_norm, pattern):
                         _apply(result[col_idx], props)
 
         for col_props in result:
@@ -910,7 +993,10 @@ class ExcelWriter(BatchWriter):
         if not self.columns:
             raise ValueError("Could not determine columns from data")
 
-        col_fmt = self._build_col_fmt_map(self.columns, col_rules=col_rules)
+        self._columns_normalized = self._peek_normalized_columns()
+        self._bind_columns()
+        col_fmt = self._build_col_fmt_map(self.columns, col_rules=col_rules,
+                                          normalized=self._columns_normalized)
         col_conditional_styles = [p.get('conditional_style') for p in col_fmt] if col_fmt else []
         rows_fmt = effective_fmt.get('rows', {})
 
@@ -987,7 +1073,7 @@ class ExcelWriter(BatchWriter):
             formatting = formatting.to_dict()
         effective_fmt = self.formatting if formatting is None else formatting
         call_col_rules = [
-            (k.lower(), k, v.to_dict() if isinstance(v, ColumnRule) else v)
+            (k, v.to_dict() if isinstance(v, ColumnRule) else v)
             for k, v in effective_fmt.get('columns', {}).items()
         ]
         self._register_call_styles(effective_fmt)
@@ -1035,7 +1121,9 @@ class ExcelWriter(BatchWriter):
         if self.workbook is None:
             raise RuntimeError("Workbook not initialized")
 
-        col_fmt = self._build_col_fmt_map(self.columns)
+        self._columns_normalized = self._peek_normalized_columns()
+        self._bind_columns()
+        col_fmt = self._build_col_fmt_map(self.columns, normalized=self._columns_normalized)
         col_conditional_styles = [p.get('conditional_style') for p in col_fmt] if col_fmt else []
         rows_fmt = self.formatting.get('rows', {})
 
@@ -1400,7 +1488,8 @@ class LinkSource:
         row_dict: Dict[str, Any],
         ref: str,
         mode: str = "external",
-        column_value: Any = None
+        column_value: Any = None,
+        key_value: Any = None,
     ) -> Optional[dict]:
         """
         Generate link info directly from row data (for self-linking or external-only).
@@ -1418,6 +1507,9 @@ class LinkSource:
             "external" or "internal"
         column_value : Any, optional
             For external_only sources, the value from the linked column
+        key_value : Any, optional
+            The row's key value, already looked up by the caller. If None,
+            it is read from ``row_dict[key_column]``.
 
         Returns
         -------
@@ -1440,7 +1532,8 @@ class LinkSource:
                 display_text = str(column_value)
             elif self.key_column:
                 # For self-linking: use key_column
-                key_value = row_dict.get(self.key_column)
+                if key_value is None:
+                    key_value = row_dict.get(self.key_column)
                 if key_value is None:
                     return None
                 display_text = str(key_value)
@@ -1676,6 +1769,9 @@ class LinkedExcelWriter(ExcelWriter):
                          write_headers=write_headers, formatting=formatting)
         #: Registered LinkSource instances, keyed by name.
         self.link_sources: Dict[str, LinkSource] = {}
+        self._source_for_this_sheet: list = []
+        self._target_sheet: Optional[str] = sheet_name
+        self._key_columns: Dict[str, str] = {}
 
     def register_link_source(self, source: LinkSource) -> None:
         """Register a link source for use across sheets."""
@@ -1711,7 +1807,7 @@ class LinkedExcelWriter(ExcelWriter):
             formatting = formatting.to_dict()
         effective_fmt = self.formatting if formatting is None else formatting
         call_col_rules = [
-            (k.lower(), k, v.to_dict() if isinstance(v, ColumnRule) else v)
+            (k, v.to_dict() if isinstance(v, ColumnRule) else v)
             for k, v in effective_fmt.get('columns', {}).items()
         ]
         self._register_call_styles(effective_fmt)
@@ -1793,6 +1889,38 @@ class LinkedExcelWriter(ExcelWriter):
         return super()._write_to_worksheet(data, worksheet, write_headers, headers,
                                            effective_fmt=effective_fmt, col_rules=col_rules)
 
+    def _bind_columns(self) -> None:
+        """Resolve ``links`` keys and source ``key_column`` names to original column names.
+
+        Each may be given as the original or the normalized column name. A
+        ``links`` key matching no column is skipped with a warning, so one
+        ``links`` dict can be shared by sheets with different columns. A
+        ``key_column`` missing from its own source sheet raises ValueError,
+        since that LinkSource can't work without it.
+        """
+        resolved_links: Dict[str, tuple] = {}
+        for col, spec in self._link_mapping.items():
+            original = self._resolve_column(col)
+            if original is None:
+                logger.warning(
+                    f"links: column '{col}' not found on sheet '{self._target_sheet}'; "
+                    f"no links added for it"
+                )
+                continue
+            resolved_links[original] = spec
+        self._link_mapping = resolved_links
+
+        self._key_columns: Dict[str, str] = {}
+        for source in self._source_for_this_sheet:
+            original = self._resolve_column(source.key_column)
+            if original is None:
+                raise ValueError(
+                    f"LinkSource '{source.name}': key_column '{source.key_column}' not found "
+                    f"on its source sheet '{self._target_sheet}' "
+                    f"(columns: {self.columns}; normalized: {self._columns_normalized})"
+                )
+            self._key_columns[source.name] = original
+
     def _apply_cell_overrides(self, cell, record, col_name, col_idx, row_idx, style_names):
         link_spec = self._link_mapping.get(col_name)
         if not link_spec:
@@ -1805,9 +1933,11 @@ class LinkedExcelWriter(ExcelWriter):
                 record, ref="", mode="external", column_value=cell.value
             )
         elif source.source_sheet == self._target_sheet:
-            key_col_letter = get_column_letter(self._col_index_map[source.key_column])
+            key_col = self._key_columns[source.name]
+            key_col_letter = get_column_letter(self._col_index_map[key_col])
             ref = f"#{self._target_sheet}!{key_col_letter}{row_idx}"
-            link_info = source.generate_link_from_row(record, ref, mode=mode)
+            link_info = source.generate_link_from_row(record, ref, mode=mode,
+                                                      key_value=record.get(key_col))
         else:
             key_value = cell.value
             link_info = source.get_link(key_value, mode=mode) if key_value is not None else None
@@ -1821,9 +1951,10 @@ class LinkedExcelWriter(ExcelWriter):
 
     def _post_row(self, record, row_idx: int) -> None:
         for source in self._source_for_this_sheet:
-            key_col_letter = get_column_letter(self._col_index_map[source.key_column])
+            key_col = self._key_columns[source.name]
+            key_col_letter = get_column_letter(self._col_index_map[key_col])
             ref = f"#{self._target_sheet}!{key_col_letter}{row_idx}"
-            key_value = record.get(source.key_column)
+            key_value = record.get(key_col)
             if key_value is not None:
                 source.cache_record(key_value, record, ref)
 

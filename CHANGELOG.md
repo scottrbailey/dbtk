@@ -19,7 +19,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `bool` is still written as a quoted string. `QUOTE_MINIMAL` (the default), `QUOTE_ALL`
   and `null_string` output are unchanged.
 
+- **`ExcelWriter` / `LinkedExcelWriter` column names: original or normalized, everywhere** —
+  column rules (`formatting['columns']` literals, globs and range endpoints), `links` keys
+  and `LinkSource.key_column` now all accept a column's original name (`'Student ID'`) or
+  its normalized Record name (`'student_id'`; for Record rows, the Record's own
+  `_fields_normalized`, so collision names like `student_id_2` work). Previously each
+  accepted only the original name, and `links`/`key_column` only in exact case, while
+  templates and `conditional_style` callables already accepted both through the Record.
+  **Output can change for existing reports:**
+  - Column rules are now **case-sensitive**: a pattern must match the original or the
+    normalized name exactly. `'email_address'` still matches `EMAIL_ADDRESS` (via its
+    normalized name), but `'Student id'` no longer matches `'Student ID'`.
+  - Globs match either form, so `'*_id'` now also matches `'Student ID'`, and
+    `'resv_*'` matches `'Resv. Date'`. Columns with spaces or punctuation in their names
+    may pick up rules they didn't before.
+  - Matching uses `fnmatch.fnmatchcase`, so results no longer depend on the OS.
+  - A literal that is one column's original name and another's normalized name picks the
+    original (same as `record['name']`).
+
 ### Fixed
+
+- **`LinkedExcelWriter` name handling** — a `links` key that matches no column now logs a
+  warning instead of silently adding no links. A `key_column` missing from its source
+  sheet raises a `ValueError` naming the LinkSource and the available columns, instead of
+  a bare `KeyError`.
 
 - **`ExcelWriter(data, file).write()` now saves the workbook** — without a `with` block,
   `write()` returned the right row count but never saved, leaving a 0-byte file. This is

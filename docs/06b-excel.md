@@ -179,11 +179,15 @@ The following styles are registered on every workbook and can be used directly b
 
 ### Column Rules
 
-`formatting['columns']` maps patterns to per-column properties. Three pattern forms are supported, all matched **case-insensitively**:
+`formatting['columns']` maps patterns to per-column properties. Patterns match a column by its **original name** (as the database or data reports it, e.g. `'Student ID'`) or its **normalized name** (the Record attribute form, e.g. `'student_id'`). Matching is case-sensitive. Three pattern forms are supported:
 
-- **Literal** — exact column name: `'notes'`
-- **Glob** — [`fnmatch`](https://docs.python.org/3/library/fnmatch.html) wildcards (`*`, `?`, `[seq]`): `'*_fee*'`, `'resv_*'`
+- **Literal** — one column name: `'notes'`. If a name is one column's original name and another column's normalized name, the original name wins.
+- **Glob** — [`fnmatch`](https://docs.python.org/3/library/fnmatch.html) wildcards (`*`, `?`, `[seq]`): `'*_fee*'`, `'resv_*'`. A column matches if either of its names does, so `'*_id'` matches `'Student ID'`.
 - **Range** — `'start:end'` applies to all columns from `start` through `end` inclusive, based on their position in the result set. Open-ended forms: `':end'` (from first column) and `'start:'` (to last column). Raises `ValueError` if either endpoint isn't found. A pattern containing `:` is only treated as a range if it has no wildcard characters and doesn't itself match a column name.
+
+A literal or glob that matches no column is skipped, so one `formatting` dict can be shared by sheets with different columns.
+
+The same original-or-normalized rule applies to `LinkedExcelWriter`'s `links` keys and `LinkSource.key_column`. A `links` key that matches no column logs a warning and is skipped; a `key_column` missing from its source sheet raises `ValueError`.
 
 ```python
 'columns': {
