@@ -7,6 +7,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased]
+
+### Changed
+
+- **`CSVWriter` with `quoting=csv.QUOTE_NONNUMERIC` no longer quotes numbers** — every
+  value used to be turned into a string before `csv.writer` saw it, so `QUOTE_NONNUMERIC`
+  quoted `int`, `float` and `Decimal` values too (it behaved like `QUOTE_ALL`).
+  `CSVWriter.to_string()` now returns `int`, `float` and `Decimal` unchanged, so they are
+  written unquoted. **Output changes for anyone already using `QUOTE_NONNUMERIC`.**
+  `bool` is still written as a quoted string. `QUOTE_MINIMAL` (the default), `QUOTE_ALL`
+  and `null_string` output are unchanged.
+
+### Fixed
+
+- **`ExcelWriter(data, file).write()` now saves the workbook** — without a `with` block,
+  `write()` returned the right row count but never saved, leaving a 0-byte file. This is
+  the one-shot usage shown in the Excel docs. Inside a `with` block, `write()` still leaves
+  saving to exit, so `write_batch()` can follow it.
+
+- **`ExcelWriter` no longer leaves an empty file behind** — the writability check at init
+  created an empty file and kept it, so a run that was killed, or failed outside a `with`
+  block, broke the next run with "not a valid Excel workbook". The probe file is now
+  created with `'xb'` (it can't truncate a file another job just created) and deleted
+  straight away. An existing 0-byte file is treated as a new workbook. An existing
+  non-empty file is never deleted or altered by the check, which still raises
+  `PermissionError` at init when the file is locked (e.g. open in Excel).
+
+- **`ExcelWriter` failure handling** — completed sheets survive a failure and half-written
+  sheets don't:
+  - If `write_batch()` (or `write()`) fails while writing, that sheet is removed from the
+    workbook and the error is re-raised. Applies to `LinkedExcelWriter` too.
+  - If a `with` block exits with an exception and no sheets remain, nothing is saved.
+    Previously openpyxl wrote ~3 KB of junk, the real error was masked by an `IndexError`,
+    and the next run failed with a `KeyError`.
+  - Otherwise the workbook is saved and a warning lists the sheets written this run and
+    the sheets left over from earlier runs.
+  - Note: if a query fails *between* batches to the same sheet, the partial sheet is kept,
+    because the writer can't tell it's incomplete. Jobs sharing one workbook must run one
+    after another: each writer loads and saves the whole file, so the last save wins.
+
+---
+
 ## [0.9.1] - 2026-10-22
 
 ### Added

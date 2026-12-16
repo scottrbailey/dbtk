@@ -207,7 +207,7 @@ documentation for the full rundown.
 to_csv(data, file=None, headers=None, write_headers=True, null_string=None, compression='infer', **csv_kwargs)
 ```
 
-`**csv_kwargs` pass straight through to `csv.writer()` (`delimiter`, `quotechar`, `quoting`, etc.). `null_string` controls how `None` values render (default `''`; set `settings['null_string_csv']` to change the global default).
+`**csv_kwargs` pass straight through to `csv.writer()` (`delimiter`, `quotechar`, `quoting`, etc.). `null_string` controls how `None` values render (default `''`; set `settings['null_string_csv']` to change the global default). With `quoting=csv.QUOTE_NONNUMERIC`, `int`, `float` and `Decimal` values are written unquoted; everything else (including dates, booleans and `null_string`) is quoted.
 
 ```python
 # Custom delimiter and null representation

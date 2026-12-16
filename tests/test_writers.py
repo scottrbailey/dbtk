@@ -302,12 +302,13 @@ class TestBaseWriter:
         assert result == ''
 
     def test_to_string_number(self, tmp_path, sample_records):
-        """Test BaseWriter.to_string() handles numbers."""
+        """CSVWriter.to_string() leaves numbers as numbers (csv.writer str()s them),
+        so QUOTE_NONNUMERIC can recognise them."""
         output_file = tmp_path / "output.csv"
         writer = CSVWriter(sample_records, output_file)
 
-        assert writer.to_string(42) == '42'
-        assert writer.to_string(3.14) == '3.14'
+        assert writer.to_string(42) == 42
+        assert writer.to_string(3.14) == 3.14
 
     def test_row_count(self, tmp_path, sample_records):
         """Test that row_count is correctly tracked."""

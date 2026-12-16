@@ -39,6 +39,15 @@ with ExcelWriter(file='report.xlsx') as writer:
 
 The first `write_batch()` to a sheet writes the header row; subsequent calls to the **same** sheet append rows without repeating it. Writing to a different `sheet_name` starts a new sheet.
 
+### Saving and Failures
+
+- Outside a `with` block, `write()` saves the workbook before returning. Inside one, the workbook is saved when the block exits, so `write()` can be followed by `write_batch()`.
+- The output path is checked for writability when the writer is created, so a file left open in Excel fails *before* your query runs, not after it. The check leaves no file behind, and never alters an existing workbook.
+- If writing a batch fails, that sheet is removed and the error is re-raised, so a half-written sheet is never saved.
+- If the `with` block exits with an exception, sheets completed earlier are still saved, and a warning lists the sheets written this run and those left over from earlier runs. If there are no sheets to save, the file is left alone.
+- **Partial sheets between batches:** if a query fails *between* `write_batch()` calls to the same sheet, the rows already written to that sheet are kept. The writer can't tell the sheet is incomplete.
+- **Shared workbooks:** each writer loads the whole file and saves the whole file, so jobs that write to the same workbook must run one after another. If they overlap, the last save wins.
+
 ### Custom Headers
 
 Pass `headers` explicitly when the column names in the query aren't what you want in the report — for example, Oracle's 30-character column name limit forces aliases that make poor headers, or you simply want friendlier labels:

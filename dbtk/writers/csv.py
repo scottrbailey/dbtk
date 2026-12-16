@@ -2,6 +2,7 @@
 
 import csv
 import logging
+from decimal import Decimal
 from typing import Union, List, Optional, Any, TextIO
 from pathlib import Path
 
@@ -44,11 +45,18 @@ class CSVWriter(BatchWriter):
                          compression=compression, **csv_kwargs)
         self.null_string = null_string or settings.get('null_string_csv', '')
 
-    def to_string(self, obj: Any) -> str:
+    def to_string(self, obj: Any) -> Any:
         """Convert object to string for CSV output.
-           Change settings['null_string_csv'] to change null value representation."""
+           Change settings['null_string_csv'] to change null value representation.
+
+           int, float and Decimal are returned unchanged so csv.QUOTE_NONNUMERIC
+           can tell they are numbers; csv.writer writes them with str(), so other
+           quoting modes produce the same text as before. bool is converted to a
+           string like any other value."""
         if obj is None:
             return self.null_string
+        elif isinstance(obj, (int, float, Decimal)) and not isinstance(obj, bool):
+            return obj
         else:
             return to_string(obj)
 

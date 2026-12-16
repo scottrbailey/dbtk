@@ -1292,6 +1292,44 @@ class TestBulkSurgePostgresRollback:
         fresh_db.close()
 
 
+class TestBulkSurgePostgresNulls:
+    """CSVWriter feeds Postgres COPY with null_string='\\N'; NULL and '' must
+    stay distinct in a text column, and numbers must still load. Requires a
+    live postgres like TestBulkSurgePostgresRollback; skips otherwise."""
+
+    def test_null_and_empty_string_stay_distinct(self, postgres_db):
+        db = postgres_db
+        cur = db.cursor()
+        cur.execute("DROP TABLE IF EXISTS bulk_null_test")
+        cur.execute("CREATE TABLE bulk_null_test (id INT PRIMARY KEY, name TEXT, amount NUMERIC(8,2))")
+        db.commit()
+
+        table = Table('bulk_null_test', {
+            'id': {'field': 'id', 'primary_key': True},
+            'name': {'field': 'name'},
+            'amount': {'field': 'amount'},
+        }, cursor=cur, null_values=())  # Table maps '' to NULL by default
+
+        from decimal import Decimal
+        records = [
+            {'id': 1, 'name': None, 'amount': Decimal('1.50')},
+            {'id': 2, 'name': '', 'amount': None},
+            {'id': 3, 'name': 'Toph', 'amount': Decimal('-2.25')},
+        ]
+        BulkSurge(table).load(records)
+        db.commit()
+
+        cur.execute("SELECT id, name IS NULL, name, amount FROM bulk_null_test ORDER BY id")
+        rows = [tuple(r) for r in cur.fetchall()]
+        assert rows == [
+            (1, True, None, Decimal('1.50')),
+            (2, False, '', None),
+            (3, False, 'Toph', Decimal('-2.25')),
+        ]
+        cur.execute("DROP TABLE bulk_null_test")
+        db.commit()
+
+
 class TestBulkSurgeOracleDirectTableName:
     """_load_oracle_direct() schema/table parsing, exercised without a live Oracle connection."""
 

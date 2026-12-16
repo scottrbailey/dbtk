@@ -234,6 +234,23 @@ class ExcelWriter(BatchWriter):
         with ExcelWriter(file='large.xlsx') as writer:
             for batch in large_generator:
                 writer.write_batch(batch, sheet_name='Data')  # appends to 'Data'
+
+    Saving and failures:
+
+    - Outside a ``with`` block, ``write()`` saves the workbook itself. Inside
+      one, the workbook is saved on exit.
+    - If writing a batch fails, that sheet is removed from the workbook and
+      the error is re-raised, so a half-written sheet is never saved.
+    - If the ``with`` block exits with an exception, the workbook is still
+      saved (so sheets completed earlier survive) and a warning lists the
+      sheets written this run and those left over from earlier runs. If no
+      sheets remain, nothing is saved.
+    - If a query fails *between* batches to the same sheet, the rows already
+      written to that sheet are kept: the writer cannot tell the sheet is
+      incomplete.
+    - Each writer loads and saves the whole file, so jobs that share a
+      workbook must run one after another; when they overlap, the last save
+      wins.
     """
 
     accepts_file_handle = False
@@ -284,6 +301,7 @@ class ExcelWriter(BatchWriter):
         self.active_sheet: Optional[str] = sheet_name
         self.workbook: Optional[Workbook] = None
         self._sheets_written_this_session: set = set()
+        self._in_context: bool = False
         self.formatting: dict = formatting or {}
 
         self._link_mapping: dict = {}
@@ -299,18 +317,10 @@ class ExcelWriter(BatchWriter):
     def _load_or_create_workbook(self) -> None:
         """Load existing workbook or create a new one."""
         try:
-            if self.output_path.exists():
-                with open(self.output_path, mode='r+b'):
-                    # make sure it is actually writable (not open in Excel)
-                    pass
+            if not self._probe_output_path():
                 self.workbook = load_workbook(self.output_path)
                 logger.info(f"Loaded existing workbook: {self.output_path}")
             else:
-                # make sure path is writable
-                with open(self.output_path, mode='wb'):
-                    pass
-                # clean up empty file that was just created so an exception doesn't leave us with an invalid Excel file
-                # self.output_path.unlink()
                 self.workbook = Workbook()
                 if 'Sheet' in self.workbook.sheetnames:
                     self.workbook.remove(self.workbook['Sheet'])
@@ -326,6 +336,53 @@ class ExcelWriter(BatchWriter):
             )
 
         self._register_styles()
+
+    def _probe_output_path(self) -> bool:
+        """Check that output_path is writable and say whether to start a new workbook.
+
+        Runs at init so a locked or unwritable path fails before any query
+        runs. A missing path is probed by exclusively creating it ('xb', so a
+        file another job just created is never truncated), and the probe is
+        deleted at once so a crash can't leave an empty, invalid workbook
+        behind. An existing file is opened 'r+b' to check it isn't locked
+        (e.g. open in Excel) and is never deleted or altered here.
+
+        Returns
+        -------
+        bool
+            True if a new workbook should be created (the path didn't exist,
+            or holds a 0-byte file left by an earlier failed run); False if
+            the existing workbook should be loaded.
+
+        Raises
+        ------
+        PermissionError
+            If the path can't be created or the existing file can't be
+            opened for writing.
+        """
+        try:
+            with open(self.output_path, mode='xb'):
+                pass
+        except FileExistsError:
+            pass  # existing file, possibly created by another job just now
+        else:
+            # We created this probe, so it's ours to remove.
+            try:
+                if self.output_path.stat().st_size == 0:
+                    self.output_path.unlink()
+            except FileNotFoundError:
+                pass  # already removed (e.g. another writer's 0-byte cleanup)
+            return True
+
+        with open(self.output_path, mode='r+b'):
+            pass  # make sure it is actually writable (not open in Excel)
+        return self.output_path.stat().st_size == 0
+
+    def _discard_sheet(self, sheet_name: str) -> None:
+        """Remove a sheet whose write failed so a partial sheet is never saved."""
+        if self.workbook is not None and sheet_name in self.workbook.sheetnames:
+            self.workbook.remove(self.workbook[sheet_name])
+        self._sheets_written_this_session.discard(sheet_name)
 
     def _add_named_style(self, style: 'NamedStyle') -> None:
         """Register a NamedStyle if not already in the workbook, and cache the object."""
@@ -916,6 +973,12 @@ class ExcelWriter(BatchWriter):
         formatting : ExcelFormat or dict, optional
             Per-call formatting override. ``None`` (default) uses the writer-level
             formatting. Pass ``{}`` to write this sheet with no formatting.
+
+        Raises
+        ------
+        Exception
+            Whatever writing the batch raised. The target sheet is removed
+            from the workbook first, so a half-written sheet is never saved.
         """
         if self.workbook is None:
             raise RuntimeError("Workbook not initialized")
@@ -935,23 +998,27 @@ class ExcelWriter(BatchWriter):
 
         worksheet = self._get_or_create_worksheet(target_sheet)
 
-        # Clear sheet if this is the first write to it in this session
-        if target_sheet not in self._sheets_written_this_session:
-            self._clear_worksheet(worksheet)
-            self._sheets_written_this_session.add(target_sheet)
+        try:
+            # Clear sheet if this is the first write to it in this session
+            if target_sheet not in self._sheets_written_this_session:
+                self._clear_worksheet(worksheet)
+                self._sheets_written_this_session.add(target_sheet)
 
-        tab_color = effective_fmt.get('tab_color')
-        if tab_color:
-            worksheet.sheet_properties.tabColor = tab_color.lstrip('#')
+            tab_color = effective_fmt.get('tab_color')
+            if tab_color:
+                worksheet.sheet_properties.tabColor = tab_color.lstrip('#')
 
-        row_count = self._write_to_worksheet(
-            data=data,
-            worksheet=worksheet,
-            write_headers=self.write_headers,
-            headers=headers,
-            effective_fmt=effective_fmt,
-            col_rules=call_col_rules,
-        )
+            row_count = self._write_to_worksheet(
+                data=data,
+                worksheet=worksheet,
+                write_headers=self.write_headers,
+                headers=headers,
+                effective_fmt=effective_fmt,
+                col_rules=call_col_rules,
+            )
+        except Exception:
+            self._discard_sheet(target_sheet)
+            raise
 
         self._row_num += row_count
         logger.info(f"Wrote {row_count} rows to sheet '{target_sheet}' (total: {self._row_num})")
@@ -974,7 +1041,16 @@ class ExcelWriter(BatchWriter):
 
         target_sheet = self.active_sheet or 'Data'
         worksheet = self._get_or_create_worksheet(target_sheet)
+        try:
+            self._write_data_to_sheet(worksheet, target_sheet, col_fmt,
+                                      col_conditional_styles, rows_fmt)
+        except Exception:
+            self._discard_sheet(target_sheet)
+            raise
 
+    def _write_data_to_sheet(self, worksheet: 'Worksheet', target_sheet: str, col_fmt: list,
+                             col_conditional_styles: list, rows_fmt: dict) -> None:
+        """Body of _write_data(), split out so a failure can discard the sheet."""
         if target_sheet not in self._sheets_written_this_session:
             self._clear_worksheet(worksheet)
             self._sheets_written_this_session.add(target_sheet)
@@ -1030,13 +1106,60 @@ class ExcelWriter(BatchWriter):
             finally:
                 self.workbook = None  # Mark as saved to prevent duplicate saves
 
+    def write(self) -> int:
+        """
+        Write the data given at initialisation to the active sheet.
+
+        Outside a ``with`` block the workbook is saved before returning; if
+        writing fails, nothing is saved. Inside a ``with`` block the workbook
+        is saved on exit, so ``write_batch()`` can follow.
+
+        Returns
+        -------
+        int
+            Number of rows written.
+        """
+        if self._in_context:
+            return super().write()
+        try:
+            row_count = super().write()
+        except Exception:
+            self.workbook = None  # discard: leave the file as it was
+            raise
+        self._save_workbook()
+        return row_count
+
     def close(self):
         """Close the writer and save the workbook."""
         self._save_workbook()
 
+    def __enter__(self):
+        """Context manager entry: defer saving to __exit__."""
+        self._in_context = True
+        return self
+
     def __exit__(self, exc_type, exc_val, exc_tb):
-        """Save workbook on context exit."""
+        """Save workbook on context exit.
+
+        On an exception, sheets completed before it are still saved (a sheet
+        whose write failed has already been removed) and a warning lists what
+        the file holds. If no sheets remain, nothing is saved.
+        """
+        self._in_context = False
         try:
+            if exc_type is not None and self.workbook is not None:
+                sheets = list(self.workbook.sheetnames)
+                if not sheets:
+                    logger.warning(f"Not saving '{self.output_path}' after error: no sheets to save")
+                    self.workbook = None
+                else:
+                    written = [s for s in sheets if s in self._sheets_written_this_session]
+                    left_over = [s for s in sheets if s not in self._sheets_written_this_session]
+                    logger.warning(
+                        f"Saving '{self.output_path}' after error. "
+                        f"Sheets written this run: {written or 'none'}; "
+                        f"sheets left over from before: {left_over or 'none'}"
+                    )
             self.close()
         finally:
             if self.output_path.exists() and self.output_path.stat().st_size == 0:
@@ -1599,51 +1722,55 @@ class LinkedExcelWriter(ExcelWriter):
 
         worksheet = self._get_or_create_worksheet(target_sheet)
 
-        # Clear sheet if this is the first write to it in this session
-        if target_sheet not in self._sheets_written_this_session:
-            self._clear_worksheet(worksheet)
-            self._sheets_written_this_session.add(target_sheet)
+        try:
+            # Clear sheet if this is the first write to it in this session
+            if target_sheet not in self._sheets_written_this_session:
+                self._clear_worksheet(worksheet)
+                self._sheets_written_this_session.add(target_sheet)
 
-        tab_color = effective_fmt.get('tab_color')
-        if tab_color:
-            worksheet.sheet_properties.tabColor = tab_color.lstrip('#')
+            tab_color = effective_fmt.get('tab_color')
+            if tab_color:
+                worksheet.sheet_properties.tabColor = tab_color.lstrip('#')
 
-        # Parse links dict into resolved mapping: column → (source, mode)
-        link_mapping = {}
-        if links:
-            for col, spec in links.items():
-                if ':' in spec:
-                    source_name, mode_str = spec.split(':', 1)
-                    mode = mode_str.lower()
-                    if mode not in {'internal', 'external'}:
-                        raise ValueError(f"Invalid mode '{mode_str}' in link spec '{spec}'")
-                else:
-                    source_name = spec
-                    mode = "external"
+            # Parse links dict into resolved mapping: column → (source, mode)
+            link_mapping = {}
+            if links:
+                for col, spec in links.items():
+                    if ':' in spec:
+                        source_name, mode_str = spec.split(':', 1)
+                        mode = mode_str.lower()
+                        if mode not in {'internal', 'external'}:
+                            raise ValueError(f"Invalid mode '{mode_str}' in link spec '{spec}'")
+                    else:
+                        source_name = spec
+                        mode = "external"
 
-                if source_name not in self.link_sources:
-                    raise ValueError(f"Unknown LinkSource '{source_name}'")
+                    if source_name not in self.link_sources:
+                        raise ValueError(f"Unknown LinkSource '{source_name}'")
 
-                link_mapping[col] = (self.link_sources[source_name], mode)
+                    link_mapping[col] = (self.link_sources[source_name], mode)
 
-        # Determine if this sheet is a source sheet for any registered LinkSource
-        # Skip external_only sources since they don't cache
-        source_for_this_sheet = [
-            src for src in self.link_sources.values()
-            if not src.external_only and src.source_sheet == target_sheet
-        ]
+            # Determine if this sheet is a source sheet for any registered LinkSource
+            # Skip external_only sources since they don't cache
+            source_for_this_sheet = [
+                src for src in self.link_sources.values()
+                if not src.external_only and src.source_sheet == target_sheet
+            ]
 
-        row_count = self._write_to_worksheet(
-            data=data,
-            worksheet=worksheet,
-            write_headers=self.write_headers,
-            headers=headers,
-            link_mapping=link_mapping,
-            source_for_this_sheet=source_for_this_sheet,
-            target_sheet=target_sheet,
-            effective_fmt=effective_fmt,
-            col_rules=call_col_rules,
-        )
+            row_count = self._write_to_worksheet(
+                data=data,
+                worksheet=worksheet,
+                write_headers=self.write_headers,
+                headers=headers,
+                link_mapping=link_mapping,
+                source_for_this_sheet=source_for_this_sheet,
+                target_sheet=target_sheet,
+                effective_fmt=effective_fmt,
+                col_rules=call_col_rules,
+            )
+        except Exception:
+            self._discard_sheet(target_sheet)
+            raise
 
         self._row_num += row_count
         logger.info(f"Wrote {row_count} rows to sheet '{target_sheet}' with linking")
