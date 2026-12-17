@@ -280,6 +280,8 @@ $ dbtk checkup
 $ dbtk config-setup
 ```
 
+**Keys or passwords starting with `-`:** about 1 in 64 generated keys begins with `-`, which the command line reads as an option (quoting doesn't help: the shell removes the quotes). Put `--` before a positional value, `dbtk store-key -- -AbC…=`, and attach option values with `=`, `dbtk migrate-config old.yml new.yml --new-key=-AbC…=`.
+
 If the `dbtk` command is not found (e.g. pip-installed without admin privileges so the
 scripts directory is not in PATH), every command above can be run as `python -m dbtk`
 instead:

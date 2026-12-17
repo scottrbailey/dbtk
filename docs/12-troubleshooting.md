@@ -159,6 +159,18 @@ dbtk checkup
 dbtk encrypt-config dbtk.yml
 ```
 
+### Key Rejected as "unrecognized arguments"
+
+**Problem:** `dbtk store-key -AbC…=` fails with `error: unrecognized arguments` (or `--new-key -AbC…=` with `expected one argument`).
+
+**Cause:** the key starts with `-`, so it's read as an option. About 1 in 64 keys does. Quoting doesn't help.
+
+**Solution:** put `--` before a positional key, or attach an option's value with `=`:
+```bash
+dbtk store-key -- -AbC…=
+dbtk migrate-config old.yml new.yml --new-key=-AbC…=
+```
+
 ---
 
 ## SQL and Query Issues
