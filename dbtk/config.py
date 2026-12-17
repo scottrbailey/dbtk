@@ -5,6 +5,7 @@ Supports YAML configuration files with optional password encryption and global s
 """
 
 import os
+import subprocess
 from textwrap import dedent
 import logging
 from pathlib import Path
@@ -26,6 +27,139 @@ except ImportError:
     HAS_KEYRING = False
 
 logger = logging.getLogger(__name__)
+
+# Module-level so tests can exercise the Windows branch on POSIX (patching
+# os.name itself breaks pathlib).
+_IS_WINDOWS = os.name == 'nt'
+
+
+def _key_file_path() -> Path:
+    """Path of the encryption key file: ``~/.config/dbtk.key`` for the user running the process."""
+    return Path.home() / '.config' / 'dbtk.key'
+
+
+def _check_key_file_permissions(path: Path) -> None:
+    """Refuse a key file that isn't private to the current user.
+
+    POSIX: the file must be owned by the current user and have no group or
+    other permissions (like SSH private keys). Windows: mode bits don't
+    reflect NTFS ACLs, so instead the file must be inside the user's profile
+    (``USERPROFILE``), whose ACLs are private by default; ACLs are not
+    checked.
+
+    Raises
+    ------
+    PermissionError
+        If the file fails the check, with a message saying how to fix it.
+    """
+    if _IS_WINDOWS:
+        profile = os.environ.get('USERPROFILE')
+        try:
+            if not profile:
+                raise ValueError
+            Path(os.path.normcase(str(path.resolve()))).relative_to(
+                os.path.normcase(str(Path(profile).resolve())))
+        except ValueError:
+            raise PermissionError(
+                f"Key file {path} is not inside your user profile ({profile or 'USERPROFILE not set'}). "
+                f"DBTK only reads a key file from the profile, whose permissions are private by default. "
+                f"Check whether HOME is set to another location."
+            )
+        return
+
+    st = path.stat()
+    uid = os.getuid()
+    if st.st_uid != uid:
+        raise PermissionError(
+            f"Key file {path} is owned by uid {st.st_uid}, not the current user (uid {uid}). "
+            f"Only a key file you own is used."
+        )
+    if st.st_mode & 0o077:
+        raise PermissionError(
+            f"Key file {path} is accessible by other users (mode {oct(st.st_mode & 0o777)}). "
+            f"Run: chmod 600 {path}"
+        )
+
+
+def _read_key_file(path: Path) -> Optional[str]:
+    """Return the key stored in ``path``, or None if the file doesn't exist.
+
+    Raises
+    ------
+    PermissionError
+        If the file isn't private to the current user.
+    ValueError
+        If the file doesn't hold a valid Fernet key.
+    """
+    if not path.is_file():
+        return None
+    _check_key_file_permissions(path)
+    key = path.read_text(encoding='ascii').strip()
+    if not _valid_fernet(key):
+        raise ValueError(f"Key file {path} does not contain a valid encryption key")
+    return key
+
+
+def _restrict_windows_acl(path: Path) -> None:
+    """Best effort: make ``path`` readable only by the current Windows user.
+
+    Removes inherited permissions and grants full control to the current user
+    only, with ``icacls``. Only its exit code is checked (its output is
+    localized). On failure the file is kept and a warning is logged.
+    """
+    user = os.environ.get('USERNAME', '')
+    domain = os.environ.get('USERDOMAIN', '')
+    principal = f"{domain}\\{user}" if domain else user
+    try:
+        result = subprocess.run(
+            ['icacls', str(path), '/inheritance:r', '/grant:r', f"{principal}:F"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        ok = result.returncode == 0
+    except OSError:
+        ok = False
+    if not ok:
+        logger.warning(
+            f"Could not restrict permissions on {path} with icacls; it keeps the permissions "
+            f"inherited from your profile. Check them with: icacls \"{path}\""
+        )
+
+
+def _write_key_file(path: Path, key: str, force: bool) -> bool:
+    """Write ``key`` to ``path`` so it is never readable by other users.
+
+    The file is created with mode 0o600 (``O_EXCL``, so an existing file is
+    never truncated). With ``force``, the key is written to a temporary file
+    and moved into place, so a key file always exists and the new one gets
+    fresh permissions.
+
+    Returns
+    -------
+    bool
+        True if the key was written; False if a key file already exists and
+        ``force`` is False.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    target = path.with_name(f".{path.name}.tmp{os.getpid()}") if force else path
+    if force and target.exists():
+        target.unlink()  # left behind by an earlier crashed run with this pid
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_BINARY', 0)
+    try:
+        fd = os.open(str(target), flags, 0o600)
+    except FileExistsError:
+        return False
+    try:
+        with os.fdopen(fd, 'wb') as f:
+            f.write(key.encode('ascii') + b'\n')
+        if _IS_WINDOWS:
+            _restrict_windows_acl(target)
+        if force:
+            os.replace(str(target), str(path))
+    except Exception:
+        if force and target.exists():
+            target.unlink()
+        raise
+    return True
 
 
 def _expand_env_var(value: str) -> str:
@@ -122,7 +256,13 @@ def diagnose_config(config_file: Optional[str] = None) -> List[Tuple[str, str]]:
 
     # 3. Keys — safe peek, no decrypt
     env_key = os.getenv('DBTK_ENCRYPTION_KEY')
-    keyring_key = keyring.get_password('dbtk', 'encryption_key') if HAS_KEYRING else None
+    keyring_key = None
+    keyring_error = None
+    if HAS_KEYRING:
+        try:
+            keyring_key = keyring.get_password('dbtk', 'encryption_key')
+        except Exception as e:  # e.g. no Secret Service on a headless server
+            keyring_error = e
 
     if env_key:
         results.append(('✓', "DBTK_ENCRYPTION_KEY set"))
@@ -130,14 +270,45 @@ def diagnose_config(config_file: Optional[str] = None) -> List[Tuple[str, str]]:
     else:
         results.append(('?', "No env key"))
 
-    if keyring_key:
+    key_file = _key_file_path()
+    file_key = None
+    file_unusable = False
+    if key_file.is_file():
+        try:
+            file_key = _read_key_file(key_file)
+            results.append(('✓', f"Key file set: {key_file}"))
+            results.append(('✓', "Key file valid"))
+        except PermissionError as e:
+            file_unusable = True
+            results.append(('✗', f"Key file refused: {e}"))
+        except ValueError:
+            file_unusable = True
+            results.append(('✓', f"Key file set: {key_file}"))
+            results.append(('✗', "Key file invalid"))
+    else:
+        results.append(('?', f"No key file ({key_file})"))
+
+    if keyring_error is not None:
+        results.append(('?', f"Keyring not accessible: {keyring_error}"))
+    elif keyring_key:
         results.append(('✓', "Keyring key set"))
         results.append(('✓', "Keyring key valid") if _valid_fernet(keyring_key) else ('✗', "Keyring key invalid"))
     elif HAS_KEYRING:
         results.append(('?', "Keyring empty"))
 
-    if env_key and keyring_key:
-        results.append(('✓', "Keys match") if env_key == keyring_key else ('✗', "KEYS MISMATCH"))
+    sources = [(name, key) for name, key in
+               (('env', env_key), ('key file', file_key), ('keyring', keyring_key)) if key]
+    if file_unusable and not env_key:
+        # lookup stops at an unusable key file rather than falling through to the keyring
+        results.append(('✗', "No usable key: fix or remove the key file"))
+    elif sources:
+        results.append(('✓', f"Using key from: {sources[0][0]}"))
+    if len(sources) > 1:
+        names = ', '.join(name for name, _ in sources)
+        if len({key for _, key in sources}) == 1:
+            results.append(('✓', f"Keys match ({names})"))
+        else:
+            results.append(('✗', f"KEYS MISMATCH ({names})"))
 
     # 4. Encrypted passwords? — ask the manager, not the file
     enc_count = sum(
@@ -451,11 +622,25 @@ class ConfigManager:
         self._apply_settings()
 
     def _get_encryption_key(self) -> bytes:
-        """Get encryption key from keyring or environment variable."""
+        """Get the encryption key.
+
+        Looks in order at the ``DBTK_ENCRYPTION_KEY`` environment variable,
+        the key file ``~/.config/dbtk.key``, then the system keyring. A key
+        file that exists but isn't private to the current user, or holds an
+        invalid key, raises instead of falling through to the keyring.
+        """
         # environment variable takes precedence
         key_str = os.environ.get('DBTK_ENCRYPTION_KEY')
         if key_str:
             logger.debug("Using DBTK_ENCRYPTION_KEY from environment")
+            return key_str.encode()
+
+        # key file is an explicit choice: use it without touching the keyring,
+        # which on headless servers often fails (no D-Bus/Secret Service)
+        key_file = _key_file_path()
+        key_str = _read_key_file(key_file)
+        if key_str:
+            logger.debug(f"Using encryption key from {key_file}")
             return key_str.encode()
 
         if HAS_KEYRING:
@@ -470,16 +655,19 @@ class ConfigManager:
                 logger.warning(f"Keyring access failed: {e}")
 
 
+        keyring_note = "" if HAS_KEYRING else " (keyring package not installed)"
+        msg = (
+            "Encryption key not found. DBTK looks in:\n"
+            "  1. the DBTK_ENCRYPTION_KEY environment variable\n"
+            f"  2. the key file {key_file}\n"
+            f"  3. the system keyring{keyring_note}\n"
+        )
         if HAS_KEYRING:
-            msg = dedent("""\
-            Encryption key not found in environment or keyring.
-            Run: `dbtk store-key` to generate and store a new encryption key in the keyring.
-            """)
-        else:
-            msg = dedent("""\
-            Encryption key not found in environment or keyring.
-            Run `dbtk generate-key` to generate and a new encryption key
-            then in the DBTK_ENCRYPTION_KEY environment variable.""")
+            msg += "Run `dbtk store-key` to generate a key and store it in the keyring, or\n"
+        msg += (
+            f"run `dbtk store-key --file` to store it in {key_file} "
+            "(for servers without a keyring)."
+        )
         raise ValueError(msg)
 
     def _get_fernet(self) -> Fernet:
@@ -668,10 +856,43 @@ class ConfigManager:
 _config_manager: Optional[ConfigManager] = None
 
 
-def store_key(key: Optional[str] = None, force: bool = False) -> None:
-    """CLI utility to store encryption key in system keyring."""
+def store_key(key: Optional[str] = None, force: bool = False, to_file: bool = False) -> None:
+    """CLI utility to store the encryption key in the system keyring or the key file.
+
+    Parameters
+    ----------
+    key : str, optional
+        Key to store. If omitted, a new key is generated.
+    force : bool, default False
+        Overwrite an existing key.
+    to_file : bool, default False
+        Store the key in ``~/.config/dbtk.key`` (readable only by the current
+        user) instead of the system keyring. For servers without a keyring.
+    """
+    if to_file:
+        if key is None:
+            key = _generate_encryption_key()
+        elif not _valid_fernet(key):
+            raise ValueError("Invalid encryption key. Must be 32 url-safe base64-encoded bytes.")
+        path = _key_file_path()
+        existed = path.exists()
+        if not _write_key_file(path, key, force):
+            msg = f"Encryption key file {path} already exists. Use --force to overwrite."
+            logger.warning(msg)
+            print(msg)
+            return
+        if existed:
+            msg = f"Encryption key file {path} already existed. Overwritten!"
+            logger.warning(msg)
+            print(msg)
+        msg = f"Stored encryption key in {path}"
+        logger.info(msg)
+        print(msg)
+        return
+
     if not HAS_KEYRING:
-        raise ValueError("Keyring not available. Install keyring package to store key in system keyring.")
+        raise ValueError("Keyring not available. Install keyring package to store key in system keyring, "
+                         "or use `dbtk store-key --file` to store it in the key file.")
 
     try:
         # check if we have a current key
@@ -720,7 +941,8 @@ def generate_encryption_key() -> str:
 
     This function generates a random encryption key that can be used to encrypt
     and decrypt data securely. The key is returned as a string and should be
-    stored in the DBTK_ENCRYPTION_KEY environment variable
+    stored in the DBTK_ENCRYPTION_KEY environment variable,
+    in the key file by calling `dbtk store-key --file [your key]`,
     or on keyring by calling `dbtk store-key [your key]`
 
 
@@ -728,9 +950,11 @@ def generate_encryption_key() -> str:
         str: A randomly generated encryption key."""
     key = _generate_encryption_key()
     if HAS_KEYRING:
-        msg = "Key generated.  Store in system keyring with `dbtk store-key [your key]`"
+        msg = ("Key generated.  Store in system keyring with `dbtk store-key [your key]` "
+               "or in the key file with `dbtk store-key --file [your key]`")
     else:
-        msg = "Key generated.  Store in DBTK_ENCRYPTION_KEY environment variable"
+        msg = ("Key generated.  Store in the key file with `dbtk store-key --file [your key]` "
+               "or in the DBTK_ENCRYPTION_KEY environment variable")
     print(msg)
     return key
 

@@ -9,6 +9,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Encryption key file `~/.config/dbtk.key`** — for headless servers without a keyring,
+  and for jobs whose process environment may not carry `DBTK_ENCRYPTION_KEY` (e.g. a
+  job scheduler that wasn't restarted after the variable was added). Lookup order is now
+  `DBTK_ENCRYPTION_KEY` → key file → keyring; when a key file exists the keyring isn't
+  touched, avoiding keyring errors on servers without D-Bus/Secret Service.
+  - `dbtk store-key --file [key]` creates the file atomically with mode `600` and won't
+    overwrite it without `--force` (which replaces it atomically).
+  - Linux/macOS: a key file not owned by the current user, or accessible by group/other,
+    is refused with a message giving the `chmod 600` command.
+  - Windows: file modes don't reflect NTFS permissions, so the key file is only read from
+    inside `%USERPROFILE%`, and `store-key --file` removes inherited permissions with
+    `icacls` (best effort, with a warning if it fails). Permissions aren't checked when
+    reading.
+  - A key file that is refused or invalid raises instead of falling back to the keyring.
+  - `dbtk checkup` reports the key file, which key source is in use, and whether env, key
+    file and keyring keys agree. It no longer crashes when the keyring is installed but
+    inaccessible.
+
 ### Changed
 
 - **`CSVWriter` with `quoting=csv.QUOTE_NONNUMERIC` no longer quotes numbers** — every

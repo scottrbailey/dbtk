@@ -691,6 +691,7 @@ dbtk checkup
 # Password encryption
 dbtk generate-key                    # Generate encryption key
 dbtk store-key [key]                 # Store key in system keyring
+dbtk store-key --file [key]          # Store key in ~/.config/dbtk.key instead
 dbtk encrypt-password <password>     # Encrypt single password
 dbtk encrypt-config [file]           # Encrypt all passwords in config
 dbtk migrate-config <old> <new>      # Migrate to new encryption key

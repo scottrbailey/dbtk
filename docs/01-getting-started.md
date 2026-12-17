@@ -374,6 +374,7 @@ dbtk checkup
 # Password encryption
 dbtk generate-key                    # Generate encryption key
 dbtk store-key                       # Store key in system keyring
+dbtk store-key --file                # Or in ~/.config/dbtk.key (servers without a keyring)
 dbtk encrypt-password <password>     # Encrypt a single password
 dbtk encrypt-config dbtk.yml         # Encrypt all passwords in config
 

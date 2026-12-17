@@ -153,11 +153,15 @@ def main():
 
     # store-key
     key_parser = subparsers.add_parser('store-key',
-                                       help='Store encryption key in system keyring (generate if not provided)')
+                                       help='Store encryption key in system keyring or key file '
+                                            '(generate if not provided)')
     key_parser.add_argument('key', nargs='?', default=None,
                             help='Encryption key to store. If omitted, a new key is generated and stored.')
+    key_parser.add_argument('--file', action='store_true',
+                            help='Store the key in ~/.config/dbtk.key (readable only by you) instead of '
+                                 'the system keyring. For servers without a keyring.')
     key_parser.add_argument('--force', action='store_true',
-                            help='Overwrite existing encryption key in system keyring')
+                            help='Overwrite an existing encryption key')
 
     # encrypt-config
     encrypt_parser = subparsers.add_parser('encrypt-config', help='Encrypt passwords in config file')
@@ -184,7 +188,7 @@ def main():
         print(key)
         return
     elif args.command == 'store-key':
-        return config.store_key(args.key, force=args.force)
+        return config.store_key(args.key, force=args.force, to_file=args.file)
     elif args.command == 'encrypt-config':
         return config.encrypt_config_file(args.config_file)
     elif args.command == 'encrypt-password':

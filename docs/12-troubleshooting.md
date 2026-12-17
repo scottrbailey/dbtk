@@ -152,11 +152,8 @@ db = postgres(
 
 **Solution:**
 ```bash
-# Verify encryption key is set
-echo $DBTK_ENCRYPTION_KEY
-
-# Or check system keyring
-dbtk store-key --show
+# See which key source is in use (env, key file, keyring) and whether they agree
+dbtk checkup
 
 # Re-encrypt with correct key
 dbtk encrypt-config dbtk.yml

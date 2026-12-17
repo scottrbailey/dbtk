@@ -228,7 +228,23 @@ If system keyring is available, this is as easy as running `dbtk store-key`. See
 DBTK looks for encryption keys in this order:
 
 1. Environment variable: `DBTK_ENCRYPTION_KEY`
-2. System keyring: service `dbtk`, key `encryption_key` (requires `keyring` library)
+2. Key file: `~/.config/dbtk.key` (home directory of the user running the process)
+3. System keyring: service `dbtk`, key `encryption_key` (requires `keyring` library)
+
+#### Key File (headless servers)
+
+On servers without a working keyring, and where you'd rather not depend on an environment variable being set in every process that runs your jobs (for example, a job scheduler that wasn't restarted after the variable was added), store the key in a file:
+
+```bash
+$ dbtk store-key --file            # generate a key and write ~/.config/dbtk.key
+$ dbtk store-key --file -- <key>   # store an existing key ('--' in case it starts with '-')
+```
+
+- The file is created readable only by you (mode `600`) and is never overwritten without `--force`.
+- **Linux/macOS:** DBTK refuses to use a key file that isn't owned by you or that group/other can access, and tells you which `chmod 600` to run.
+- **Windows:** file modes don't reflect NTFS permissions, so DBTK doesn't check them when reading. Instead it only reads the key file from inside your user profile (`%USERPROFILE%`), which is private by default, and `store-key --file` removes inherited permissions so only you can read it. Check with `icacls "%USERPROFILE%\.config\dbtk.key"`.
+- If a key file exists but is refused or invalid, DBTK raises an error instead of falling back to the keyring, so a misconfigured file never goes unnoticed. `dbtk checkup` shows which source is in use and whether the sources agree.
+- A key file protects the key exactly as well as an environment variable does: anyone who can act as your account can read either.
 
 ### Command-Line Tools
 
@@ -241,6 +257,10 @@ $ dbtk generate-key              # Generate a key to manually store in environme
 # Store key in system keyring (requires keyring library)
 $ dbtk store-key [key]            # Store provided key or generate new one
 $ dbtk store-key --force          # Overwrite existing key
+
+# Store key in ~/.config/dbtk.key instead (servers without a keyring)
+$ dbtk store-key --file [key]     # Store provided key or generate new one
+$ dbtk store-key --file --force   # Overwrite existing key file
 
 # Encrypt a single password
 $ dbtk encrypt-password mypassword
@@ -338,6 +358,8 @@ $ dbtk generate-key
 # 2. Store key securely
 $ export DBTK_ENCRYPTION_KEY=kL7xP9...   # For containers/CI
 # OR
+$ dbtk store-key --file kL7xP9...        # For servers without a keyring
+# OR
 $ dbtk store-key kL7xP9...               # For workstations with keyring
 
 # 3. Encrypt passwords in config
@@ -412,8 +434,9 @@ register_user_drivers({
 2. Never commit encryption keys to version control
 3. Use `DBTK_ENCRYPTION_KEY` environment variable in containerized environments
 4. Use system keyring on workstations (`dbtk store-key`)
-5. Set restrictive permissions on config files (`chmod 600`)
-6. Use separate configs for dev/staging/production
+5. Use the key file on servers without a keyring (`dbtk store-key --file`)
+6. Set restrictive permissions on config files (`chmod 600`)
+7. Use separate configs for dev/staging/production
 
 ## See Also
 
