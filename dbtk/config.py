@@ -931,8 +931,16 @@ def store_key(key: Optional[str] = None, force: bool = False, to_file: bool = Fa
 
 
 def _generate_encryption_key() -> str:
-    """ Generate encryption key with Fernet """
-    return Fernet.generate_key().decode()
+    """Generate a Fernet encryption key that doesn't start with '-'.
+
+    About 1 in 64 Fernet keys starts with '-', which the command line reads
+    as an option. Such keys are discarded and a new one generated, so every
+    remaining first character stays equally likely.
+    """
+    while True:
+        key = Fernet.generate_key().decode()
+        if not key.startswith('-'):
+            return key
 
 
 def generate_encryption_key() -> str:

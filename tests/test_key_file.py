@@ -290,6 +290,36 @@ def test_keyring_store_without_keyring_suggests_file(key_path):
 
 
 # ---------------------------------------------------------------------------
+# Key generation never yields a leading '-'
+# ---------------------------------------------------------------------------
+
+def key_from(first_byte: int, rest: bytes = bytes(31)) -> bytes:
+    return base64.urlsafe_b64encode(bytes([first_byte]) + rest)
+
+
+def test_generated_key_regenerates_until_no_leading_dash(monkeypatch):
+    dash1, dash2, good = key_from(0xF8), key_from(0xFB), key_from(0x00)
+    assert dash1.startswith(b'-') and dash2.startswith(b'-')
+    gen = MagicMock(side_effect=[dash1, dash2, good])
+    monkeypatch.setattr(config_module.Fernet, 'generate_key', gen)
+    assert config_module._generate_encryption_key() == good.decode()
+    assert gen.call_count == 3
+
+
+def test_generated_key_keeps_dash_after_first_char(monkeypatch):
+    middle_dash = key_from(0x00, rest=b'\xf8' * 31)
+    assert not middle_dash.startswith(b'-') and b'-' in middle_dash
+    monkeypatch.setattr(config_module.Fernet, 'generate_key', MagicMock(return_value=middle_dash))
+    assert config_module._generate_encryption_key() == middle_dash.decode()
+
+
+def test_generated_keys_are_valid_and_never_start_with_dash():
+    keys = [config_module._generate_encryption_key() for _ in range(2000)]
+    assert not any(k.startswith('-') for k in keys)
+    assert all(config_module._valid_fernet(k) for k in keys[:50])
+
+
+# ---------------------------------------------------------------------------
 # diagnose_config
 # ---------------------------------------------------------------------------
 

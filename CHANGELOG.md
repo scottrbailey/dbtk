@@ -29,6 +29,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     file and keyring keys agree. It no longer crashes when the keyring is installed but
     inaccessible.
 
+- **Generated encryption keys never start with `-`** — about 1 in 64 Fernet keys did, and
+  the command line read such a key as an option (`dbtk store-key -AbC…` failed with
+  "unrecognized arguments"). Key generation now discards those and generates again.
+  Existing keys are unaffected; for a key that starts with `-`, put `--` before it
+  (`dbtk store-key -- -AbC…`) or use `--new-key=-AbC…`.
+
 ### Changed
 
 - **`CSVWriter` with `quoting=csv.QUOTE_NONNUMERIC` no longer quotes numbers** — every
